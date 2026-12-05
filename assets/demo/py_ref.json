@@ -1,0 +1,102 @@
+{
+ "blob_sha1": "ade30aafc1ead158134b1b55253ebf6d418c0939",
+ "imgsz": 416,
+ "conf": 0.25,
+ "detections": [
+  {
+   "box": [
+    97.0,
+    54.0,
+    498.0,
+    359.0
+   ],
+   "class_id": 0,
+   "class_name": "vehicle",
+   "confidence": 0.9604,
+   "attributes": [
+    {
+     "name": "type",
+     "value": 0,
+     "value_name": "bus",
+     "confidence": 0.9848
+    }
+   ]
+  },
+  {
+   "box": [
+    553.0,
+    236.0,
+    639.0,
+    355.0
+   ],
+   "class_id": 0,
+   "class_name": "vehicle",
+   "confidence": 0.8997,
+   "attributes": [
+    {
+     "name": "type",
+     "value": 1,
+     "value_name": "car",
+     "confidence": 0.725
+    }
+   ]
+  },
+  {
+   "box": [
+    58.0,
+    244.0,
+    98.0,
+    277.0
+   ],
+   "class_id": 0,
+   "class_name": "vehicle",
+   "confidence": 0.8163,
+   "attributes": [
+    {
+     "name": "type",
+     "value": 1,
+     "value_name": "car",
+     "confidence": 0.9136
+    }
+   ]
+  },
+  {
+   "box": [
+    493.0,
+    273.0,
+    530.0,
+    325.0
+   ],
+   "class_id": 0,
+   "class_name": "vehicle",
+   "confidence": 0.7001,
+   "attributes": [
+    {
+     "name": "type",
+     "value": 1,
+     "value_name": "car",
+     "confidence": 0.8928
+    }
+   ]
+  },
+  {
+   "box": [
+    492.0,
+    267.0,
+    530.0,
+    326.0
+   ],
+   "class_id": 0,
+   "class_name": "vehicle",
+   "confidence": 0.2628,
+   "attributes": [
+    {
+     "name": "type",
+     "value": 1,
+     "value_name": "car",
+     "confidence": 0.9441
+    }
+   ]
+  }
+ ]
+}

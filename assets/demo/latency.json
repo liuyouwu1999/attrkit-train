@@ -1,0 +1,53 @@
+{
+ "protocol": {
+  "images": 40,
+  "batch": 1,
+  "warmup": 5,
+  "runs": 3,
+  "conf": 0.25,
+  "imgsz": 416,
+  "gpu": "PyTorch .pt, yolo predict default path (includes NMS for the detector schemes)",
+  "cpu": "ONNX Runtime CPUExecutionProvider, one2one no-NMS deployment decode",
+  "units": "ms per image, [mean, std]"
+ },
+ "params_M": {
+  "split": 2.5,
+  "two_stage": 4.04,
+  "attr": 2.87
+ },
+ "onnx_size_mb": {
+  "split": 9.7,
+  "two_stage": 15.86,
+  "attr": 10.49
+ },
+ "latency_ms": {
+  "gpu_pt": {
+   "split": [
+    9.0,
+    0.4
+   ],
+   "two_stage": [
+    12.3,
+    0.8
+   ],
+   "attr": [
+    9.6,
+    0.1
+   ]
+  },
+  "cpu_onnx": {
+   "split": [
+    13.3,
+    1.2
+   ],
+   "two_stage": [
+    24.1,
+    1.7
+   ],
+   "attr": [
+    12.6,
+    0.4
+   ]
+  }
+ }
+}

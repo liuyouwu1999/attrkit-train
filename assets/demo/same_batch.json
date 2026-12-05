@@ -1,0 +1,16 @@
+{
+ "protocol": "one2one (square letterbox, no NMS, conf 0.25), greedy conf-desc IoU>0.5",
+ "n_images": 707,
+ "n_gt": 2615,
+ "n_matched": {
+  "split": 1274,
+  "two_stage": 1339,
+  "attr": 1289
+ },
+ "n_common": 1127,
+ "type_acc_on_common_pct": {
+  "split": 91.0,
+  "two_stage": 90.7,
+  "attr": 91.7
+ }
+}

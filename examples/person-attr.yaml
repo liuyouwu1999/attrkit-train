@@ -1,0 +1,13 @@
+# 多属性组示例：一个类别（person）同时挂两组属性
+# helmet（no/yes）+ phone（not_calling/calling）；值名加引号，避免 YAML 把 no/yes 解析成布尔值→ attr_topk 每行 Dc = 2 + 2 = 4
+# path 按你的数据集位置修改；attributes 的值序 = 模型属性输出的拼接顺序
+path: /data/person-attr
+train: images/train
+val: images/val
+
+nc: 1
+names: {0: person}
+attributes:
+  0:
+    helmet: ['no', 'yes']
+    phone: ['not_calling', 'calling']
