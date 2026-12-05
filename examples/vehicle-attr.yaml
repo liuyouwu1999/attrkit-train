@@ -1,0 +1,11 @@
+# 通用示例：vehicle 挂 type（bus / car / truck），与 demo 数据集属性定义一致
+# path 按你的数据集位置修改；attributes 的值序 = 模型属性输出的拼接顺序
+path: /data/vehicle-attr
+train: images/train
+val: images/val
+
+nc: 1
+names: {0: vehicle}
+attributes:
+  0:
+    type: [bus, car, truck]
