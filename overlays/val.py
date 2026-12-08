@@ -552,7 +552,7 @@ class DetectionValidator(BaseValidator):
             if (
                 self.has_attrs
                 and has_pred
-                and type(getattr(self.model, "model", [None])[-1]).__name__ != "SegmentWithAttributes"
+                and getattr(self, "_head_info", {}).get("head_type") != "SegmentWithAttributes"
             ):
                 self._update_attribute_metrics(predn, pbatch)
 
