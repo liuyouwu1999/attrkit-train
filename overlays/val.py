@@ -548,7 +548,12 @@ class DetectionValidator(BaseValidator):
             )
 
             # fork: 逐实例属性指标（保留自 8.4.211-attr）
-            if self.has_attrs and has_pred:
+            # seg 头跳过：本块按检测头的 pred_attrs 数据结构实现，分割验证走独立评估脚本
+            if (
+                self.has_attrs
+                and has_pred
+                and type(getattr(self.model, "model", [None])[-1]).__name__ != "SegmentWithAttributes"
+            ):
                 self._update_attribute_metrics(predn, pbatch)
 
             if self.args.plots:
