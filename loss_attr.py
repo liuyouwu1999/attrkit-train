@@ -10,8 +10,9 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from ultralytics.utils.loss import v8DetectionLoss
+from ultralytics.utils.loss import SegmentLoss26, v8DetectionLoss
 from ultralytics.utils.tal import TaskAlignedAssigner, make_anchors
+from ultralytics.utils.torch_utils import interpolate_bilinear
 
 
 class v8DetectionAttributeLoss(v8DetectionLoss):
@@ -337,3 +338,90 @@ class E2EAttrLoss:
 
     def decay(self, x) -> float:
         return max(1 - x / max(self.one2one.hyp.epochs - 1, 1), 0) * (self.o2m_copy - self.final_o2m) + self.final_o2m
+
+
+class v8SegmentationAttributeLoss(SegmentLoss26, v8DetectionAttributeLoss):
+    """YOLO26 分割 + 逐实例属性损失：SegmentLoss26 的 box/seg/cls/dfl/sem + 属性交叉熵。
+
+    [attrkit-train modification 2026-12-08] seg spike；仅支持 dense 属性头。
+
+    MRO：SegmentLoss26 提供 mask 感知分配器（SegTaskAlignedAssigner）与
+    get_assigned_targets_and_loss；v8DetectionAttributeLoss 提供属性超参初始化、
+    _calculate_attribute_loss、_attr_assign 与独立属性分配器；两支 __init__ 经
+    super() 链都会执行。loss_names 顺序 = (box, seg, cls, dfl, attr, sem)，
+    loss 向量按下标对齐。
+    """
+
+    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None, attr_assign: tuple | None = None):
+        super().__init__(model, tal_topk, tal_topk2)  # SegmentLoss26 链（含 v8DetectionAttributeLoss 的属性初始化）
+        # SegmentLoss26.__init__ 签名不含 attr_assign，属性独立分配器在此补建
+        self.attr_assign = attr_assign
+        if attr_assign is not None and self.has_attrs and getattr(self.head, "attr_mode", "dense") != "roi":
+            self.attr_assigner = TaskAlignedAssigner(
+                topk=attr_assign[0], num_classes=self.nc, alpha=0.5, beta=6.0, topk2=attr_assign[1]
+            )
+
+    def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute detection + segmentation + attribute loss for a single branch."""
+        batch_size = preds["boxes"].shape[0]
+        (fg_mask, target_gt_idx, target_bboxes, _, _), det_loss, _det_items = self.get_assigned_targets_and_loss(preds, batch)
+
+        loss = torch.zeros(6, device=self.device)  # box, seg, cls, dfl, attr, semantic
+        pred_masks = preds["mask_coefficient"].permute(0, 2, 1).contiguous()
+        proto_raw = preds["proto"]
+        if isinstance(proto_raw, tuple) and len(proto_raw) == 2:
+            proto, pred_semantic = proto_raw
+        else:
+            proto, pred_semantic = proto_raw, None
+        loss[0], loss[2], loss[3] = det_loss[0], det_loss[1], det_loss[2]
+
+        if fg_mask.sum():
+            masks = batch["masks"].to(self.device).float()
+            if tuple(masks.shape[-2:]) != tuple(proto.shape[-2:]):  # downsample
+                proto = interpolate_bilinear(proto, masks.shape[-2:])
+            imgsz = (
+                torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=pred_masks.dtype) * self.stride[0]
+            )
+            loss[1] = self.calculate_segmentation_loss(
+                fg_mask, masks, target_gt_idx, target_bboxes, batch["batch_idx"].view(-1, 1), proto, pred_masks, imgsz
+            )
+            if pred_semantic is not None:
+                sem_idx = batch["sem_masks"].to(self.device).long().unsqueeze(1)  # Nx1xHxW
+                if self.overlap:
+                    present = masks != 0  # NxHxW
+                else:
+                    batch_idx = batch["batch_idx"].view(-1)  # [total_instances]
+                    present = torch.zeros(batch_size, *masks.shape[-2:], dtype=torch.bool, device=self.device)
+                    for i in range(batch_size):
+                        instance_mask_i = masks[batch_idx == i]  # [num_instances_i, H, W]
+                        if len(instance_mask_i):
+                            present[i] = instance_mask_i.sum(dim=0) != 0
+                # One-hot targets zeroed at uncovered pixels, without F.one_hot's int64 NxHxWxC intermediate
+                sem_masks = torch.zeros(sem_idx.shape[0], self.nc, *sem_idx.shape[2:], device=self.device)
+                sem_masks.scatter_(1, sem_idx, present.unsqueeze(1).float())  # NxCxHxW
+                loss[5] = self.bcedice_loss(pred_semantic, sem_masks)
+                loss[5] *= self.hyp.box  # sem gain
+        else:
+            # WARNING: lines below prevent Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
+            loss[1] += (proto * 0).sum() + (pred_masks * 0).sum()  # inf sums may lead to nan loss
+            if pred_semantic is not None:
+                loss[5] += (pred_semantic * 0).sum()
+
+        loss[1] *= self.hyp.box  # seg gain
+
+        # 属性项：与 v8DetectionAttributeLoss.loss 同构（seg 头仅 dense，无 roi 分支）
+        attr_weight = getattr(self.hyp, "attr", 0.5)
+        attr_preds = preds.get("attr", {}) if self.has_attrs else {}
+        if self.has_attrs and isinstance(attr_preds, dict) and attr_preds:
+            if self.attr_assign is not None:
+                fg_mask, target_gt_idx = self._attr_assign(preds, batch)
+            attr_loss = self._calculate_attribute_loss(attr_preds, batch, target_gt_idx, fg_mask)
+            loss[4] = attr_loss * attr_weight
+            # undamped attribute term with gradient, for E2EAttrLoss(attr_no_decay=True)
+            self._last_attr_term = attr_loss * batch_size * attr_weight
+        else:
+            loss[4] = torch.tensor(0.0, device=self.device)
+            self._last_attr_term = None
+
+        items = dict(zip(self.loss_names, loss.detach()))
+        return loss.sum() * batch_size, items

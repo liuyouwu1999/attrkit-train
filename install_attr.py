@@ -30,8 +30,10 @@ REPO = Path(__file__).resolve().parent
 # 拷入文件：(仓内相对路径, 包内相对路径)
 COPIED = [
     ("head_attr.py", "nn/modules/head_attr.py"),
+    ("head_attr_seg.py", "nn/modules/head_attr_seg.py"),
     ("loss_attr.py", "utils/loss_attr.py"),
     ("cfg/models/26/yolo26-attr-n.yaml", "cfg/models/26/yolo26-attr-n.yaml"),
+    ("cfg/models/26/yolo26-attr-seg-n.yaml", "cfg/models/26/yolo26-attr-seg-n.yaml"),
 ]
 
 
@@ -64,7 +66,12 @@ def find_pkg(explicit: str | None = None) -> Path:
 
 
 def _load_anchors(repo: Path) -> list[dict]:
-    return json.loads((repo / "overlays" / "anchors.json").read_text(encoding="utf-8"))
+    anchors = json.loads((repo / "overlays" / "anchors.json").read_text(encoding="utf-8"))
+    seg_file = repo / "overlays" / "anchors_seg.json"
+    if seg_file.exists():
+        # seg 锚点在检测锚点之后顺序应用；其 search 面向检测锚点替换后的文本
+        anchors += json.loads(seg_file.read_text(encoding="utf-8"))
+    return anchors
 
 
 def _load_manifest(repo: Path) -> dict:
@@ -78,25 +85,31 @@ def _patched_files(repo: Path) -> set[str]:
 
 
 def default_smoke(pkg: Path) -> None:
-    """冒烟自检：子进程构建 attr-n + 假前向 + 断言属性头存在。"""
-    yaml = pkg / "cfg" / "models" / "26" / "yolo26-attr-n.yaml"
-    code = (
-        "import torch\n"
-        "from ultralytics import YOLO\n"
-        f"m = YOLO(r'{yaml}')\n"
-        "m.model.eval()\n"
-        "last = m.model.model[-1]\n"
-        "assert type(last).__name__ == 'DetectWithAttributes', type(last).__name__\n"
-        "with torch.no_grad():\n"
-        "    m.model(torch.zeros(1, 3, 64, 64))\n"
-        "print('smoke ok')\n"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        check=True,
-        capture_output=True,
-        timeout=600,
-    )
+    """冒烟自检：子进程构建 attr 检测/分割模型 + 假前向 + 断言头类型。"""
+    cases = [
+        (pkg / "cfg" / "models" / "26" / "yolo26-attr-n.yaml", "DetectWithAttributes"),
+        (pkg / "cfg" / "models" / "26" / "yolo26-attr-seg-n.yaml", "SegmentWithAttributes"),
+    ]
+    for yaml, head_name in cases:
+        if not yaml.exists():
+            raise InstallerError(f"smoke target missing: {yaml}")
+        code = (
+            "import torch\n"
+            "from ultralytics import YOLO\n"
+            f"m = YOLO(r'{yaml}')\n"
+            "m.model.eval()\n"
+            "last = m.model.model[-1]\n"
+            f"assert type(last).__name__ == '{head_name}', type(last).__name__\n"
+            "with torch.no_grad():\n"
+            "    m.model(torch.zeros(1, 3, 64, 64))\n"
+            f"print('smoke ok: {head_name}')\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            timeout=600,
+        )
 
 
 def install(pkg: Path, repo: Path, smoke=None, force: bool = False) -> None:
