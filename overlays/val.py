@@ -197,6 +197,7 @@ class DetectionValidator(BaseValidator):
         self._attr_warned = False
 
         from ultralytics.nn.modules.head_attr import DetectWithAttributes
+        from ultralytics.nn.modules.head_attr_seg import SegmentWithAttributes
 
         if isinstance(model, DetectWithAttributes):
             head = model
@@ -220,7 +221,7 @@ class DetectionValidator(BaseValidator):
                         head = None
             if head is None:
                 for mod in model.modules():
-                    if isinstance(mod, DetectWithAttributes):
+                    if isinstance(mod, (DetectWithAttributes, SegmentWithAttributes)):
                         head = mod
                         break
 
