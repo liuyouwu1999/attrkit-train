@@ -27,6 +27,9 @@ from .conv import Conv
 from .head import Detect
 
 
+ROI_PAD = 0.1  # RoI 裁块前每边外扩比例（训练/部署同一路径，离线训头必须同值）
+
+
 def roi_align_export(feat: torch.Tensor, boxes: torch.Tensor, out_size: int, spatial_scale: float, ratio: int = 2) -> torch.Tensor:
     """RoIAlign that exports to ONNX without torchvision.
 
@@ -84,10 +87,50 @@ class RoIAttributeHead(nn.Module):
         nn.init.zeros_(self.fc.bias)
 
     def forward(self, pooled: torch.Tensor) -> torch.Tensor:
-        """pooled: (B, R, C, S, S) -> logits (B, R, attr_dim)."""
-        b, r = pooled.shape[:2]
-        z = self.body(pooled.view(b * r, *pooled.shape[2:]))
-        return self.fc(z.flatten(1)).view(b, r, -1)
+        """pooled: (B, R, C, S, S) -> logits (B, R, attr_dim)；4D (N, C, S, S) 直接返回 (N, attr_dim)。"""
+        if pooled.dim() == 5:
+            b, r = pooled.shape[:2]
+            z = self.body(pooled.reshape(b * r, *pooled.shape[2:]))
+            return self.fc(z.flatten(1)).view(b, r, -1)
+        return self.fc(self.body(pooled).flatten(1))
+
+
+class MultiRoIAttributeHead(nn.Module):
+    """多层 RoI 属性头：每个 FPN 层一座小塔（两层卷积+BN+SiLU），拼接过两层 MLP。
+
+    与 attr_stage2 离线训出的属性头逐层同构，支持把离线训好的权重
+    load_state_dict 直接移植。attr_roi_level<0 时启用（单层用 RoIAttributeHead）。
+    """
+
+    def __init__(self, c_ins, attr_dim, roi_size=7, hid=64, mlp=256):
+        super().__init__()
+        self.c_ins = list(c_ins)
+        self.roi_size = roi_size
+        self.towers = nn.ModuleDict({
+            f"l{i}": self._tower(c, hid) for i, c in enumerate(self.c_ins)
+        })
+        self.fc1 = nn.Linear(len(self.c_ins) * hid * roi_size * roi_size, mlp)
+        self.act = nn.SiLU()
+        self.fc2 = nn.Linear(mlp, attr_dim)
+
+    @staticmethod
+    def _tower(c_in, hid):
+        return nn.Sequential(
+            nn.Conv2d(c_in, hid, 3, padding=1, bias=False), nn.BatchNorm2d(hid), nn.SiLU(),
+            nn.Conv2d(hid, hid, 3, padding=1, bias=False), nn.BatchNorm2d(hid), nn.SiLU())
+
+    def forward(self, pooled):
+        """5D (B, R, sum(C), S, S) -> (B, R, attr_dim)；4D (N, sum(C), S, S) -> (N, attr_dim)。"""
+        fold = pooled.dim() == 5
+        if fold:
+            b, r, c_tot, s = pooled.shape[:4]
+            pooled = pooled.reshape(b * r, c_tot, s, s)
+        zs, ch = [], 0
+        for i, ci in enumerate(self.c_ins):
+            zs.append(self.towers[f"l{i}"](pooled[:, ch:ch + ci]).flatten(1))
+            ch += ci
+        out = self.fc2(self.act(self.fc1(torch.cat(zs, 1))))
+        return out.view(b, r, -1) if fold else out
 
 
 class DetectWithAttributes(Detect):
@@ -171,7 +214,10 @@ class DetectWithAttributes(Detect):
             pass
 
     def _switch_to_roi(self) -> None:
-        """S1: swap the dense cv4 branches for a RoI-pooled attribute head."""
+        """S1: swap the dense cv4 branches for a RoI-pooled attribute head.
+
+        attr_roi_level<0 时启用多层头（每个 FPN 层一座塔）。
+        """
         self.attr_mode = "roi"
         self.cv4 = None
         if hasattr(self, "one2one_cv4"):
@@ -180,7 +226,11 @@ class DetectWithAttributes(Detect):
         self.max_attr_dim = max(self.attr_dim_sums.values()) if self.attr_dim_sums else 0
         self.roi_level = int(getattr(self, "attr_roi_level", 0))
         self.roi_size = int(getattr(self, "attr_roi_size", 7))
-        self.roi_head = RoIAttributeHead(int(self.ch[self.roi_level]), self.max_attr_dim, self.roi_size)
+        self.roi_pad = ROI_PAD
+        if self.roi_level < 0:
+            self.roi_head = MultiRoIAttributeHead(list(self.ch), self.max_attr_dim, self.roi_size)
+        else:
+            self.roi_head = RoIAttributeHead(int(self.ch[self.roi_level]), self.max_attr_dim, self.roi_size)
         self.attr_bias_init()
         # Match dtype/device with the detection head (important for AMP), same as _init_cv4_branches
         try:
@@ -248,8 +298,31 @@ class DetectWithAttributes(Detect):
             attr_preds[cls_id] = torch.cat(attr_feats, 2)
         return attr_preds
 
-    def roi_pool(self, feat: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
-        """RoI mode helper: pool boxes (B, R, 4) xyxy in input pixels off one feature map."""
+    def roi_pool(self, feat, boxes: torch.Tensor) -> torch.Tensor:
+        """RoI mode helper: pool boxes (B, R, 4) xyxy in input pixels off feature map(s).
+
+        feat 为 list 时逐层池化后沿通道拼接 (B, R, sum(C), S, S)。裁块前每边外扩
+        ROI_PAD（GT/检测框是紧框，外扩保留判型上下文；离线训头必须同值）。
+        """
+        from ultralytics.nn.modules.head_attr import roi_align_export as _rae
+
+        pad_x = (boxes[..., 2] - boxes[..., 0]).clamp(min=1.0) * ROI_PAD
+        pad_y = (boxes[..., 3] - boxes[..., 1]).clamp(min=1.0) * ROI_PAD
+        boxes = torch.stack(
+            [
+                (boxes[..., 0] - pad_x).clamp(min=0),
+                (boxes[..., 1] - pad_y).clamp(min=0),
+                boxes[..., 2] + pad_x,
+                boxes[..., 3] + pad_y,
+            ],
+            -1,
+        )
+        if isinstance(feat, (list, tuple)):
+            pooled = [
+                roi_align_export(f, boxes, self.roi_size, 1.0 / float(self.stride[i]))
+                for i, f in enumerate(feat)
+            ]
+            return torch.cat(pooled, 2)
         stride = float(self.stride[self.roi_level])
         return roi_align_export(feat, boxes, self.roi_size, 1.0 / stride)
 
@@ -287,8 +360,9 @@ class DetectWithAttributes(Detect):
 
         preds = self.forward_head(x, **self.one2many)
         if getattr(self, "attr_mode", "dense") == "roi":
-            # RoI 模式: 训练期只带出 P3 特征, RoIAlign 在 loss 里按 GT 框做(loss 才拿得到 batch)
-            preds["roi_feat"] = x[self.roi_level]
+            # RoI 模式: 训练期只带出池化层特征, RoIAlign 在 loss 里按 GT 框做(loss 才拿得到 batch);
+            # 多层头(attr_roi_level<0)带出全部 FPN 层
+            preds["roi_feat"] = x if self.roi_level < 0 else x[self.roi_level]
         elif self.cv4 is not None:  # fuse 守卫: 8.4.211 fuse(end2end=True) 按 one2one_* 去前缀规则会把 cv4 一并置 None
             preds["attr"] = self._forward_attr(x, self.cv4)
 
@@ -296,7 +370,7 @@ class DetectWithAttributes(Detect):
             x_detach = [xi.detach() for xi in x] if self.training else x  # detach keeps one2one out of the backbone(对齐 8.4.211 父类: 训练期 detach, 推理期喂原特征)
             one2one = self.forward_head(x_detach, **self.one2one)
             if getattr(self, "attr_mode", "dense") == "roi":
-                one2one["roi_feat"] = x[self.roi_level]  # 属性特征不 detach: RoI 头的梯度回传 backbone
+                one2one["roi_feat"] = x if self.roi_level < 0 else x[self.roi_level]  # 属性特征不 detach: RoI 头的梯度回传 backbone
             else:
                 x_attr_o2o = (x_detach if getattr(self, "attr_one2one_detach", True) else x) if self.training else x  # getattr: 旧 pickled checkpoint 无此属性, 回退默认 True; 推理期对齐父类喂原特征
                 one2one["attr"] = self._forward_attr(x_attr_o2o, self.one2one_cv4)
@@ -316,8 +390,9 @@ class DetectWithAttributes(Detect):
 
             topk_labels_long = topk_labels.squeeze(-1).long()
             if getattr(self, "attr_mode", "dense") == "roi":
-                # RoI 模式: 每个 top-k 框在 P3 上池化, 一个头出一份 logits(训练/部署同一份权重)
-                attr_topk = self.roi_logits(self.roi_pool(x[self.roi_level], boxes))
+                # RoI 模式: 每个 top-k 框裁块出一份 logits(训练/部署同一份权重)
+                feat_in = x if self.roi_level < 0 else x[self.roi_level]
+                attr_topk = self.roi_logits(self.roi_pool(feat_in, boxes))
             else:
                 attr_topk = self._gather_attr_topk(preds["one2one"]["attr"], topk_idx, topk_labels_long)
             preds["one2one"]["attr_topk"] = attr_topk
@@ -341,8 +416,12 @@ class DetectWithAttributes(Detect):
             for conv_seq in branch:
                 conv_seq[-1].bias.data[:] = 0.0
         if getattr(self, "roi_head", None) is not None:
-            nn.init.zeros_(self.roi_head.fc.weight)
-            nn.init.zeros_(self.roi_head.fc.bias)
+            if hasattr(self.roi_head, "fc2"):  # 多层头: 只零初始化输出层
+                nn.init.zeros_(self.roi_head.fc2.weight)
+                nn.init.zeros_(self.roi_head.fc2.bias)
+            else:
+                nn.init.zeros_(self.roi_head.fc.weight)
+                nn.init.zeros_(self.roi_head.fc.bias)
 
     def bias_init(self):
         """Initialize biases for detection and attribute heads."""

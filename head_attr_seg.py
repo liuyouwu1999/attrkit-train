@@ -11,7 +11,10 @@ DetectWithAttributes 之于 Detect 同构：
   attr_cv4 / one2one_attr_cv4 —— Segment26 的 cv4 / one2one_cv4 已被 mask
   系数分支占用，同名会互相覆盖；属性分支命名与检测版 checkpoint 不兼容，
   属预期（seg 模型本就是新训练）；
-- spike 阶段仅支持 dense 属性头，attr_mode=roi 请求会显式报错。
+- attr_mode=roi 时与 DetectWithAttributes 同构：dense 分支换成 RoI 池化头
+  （RoIAttributeHead 单层 / MultiRoIAttributeHead 多层，GT 框 / topk 框每边
+  外扩 10% 后裁块过小分类器），训练期逐 GT 一份交叉熵，导出期对 300 个框
+  池化出 attr_topk，输出 schema 不变。
 
 导出语义（end2end，与 DetectWithAttributes 对齐）：
     (y, attr_topk, mask_coeff_topk, proto)
@@ -32,6 +35,7 @@ from ultralytics.utils import LOGGER
 
 from .conv import Conv
 from .head import Segment26
+from .head_attr import MultiRoIAttributeHead, ROI_PAD, RoIAttributeHead
 
 
 class SegmentWithAttributes(Segment26):
@@ -70,7 +74,7 @@ class SegmentWithAttributes(Segment26):
         self.attr_one2one_detach = True
         self.attr_dim_sums = {cls_id: sum(dims) for cls_id, dims in self.attr_dims.items()}
         self.max_attr_dim = max(self.attr_dim_sums.values()) if self.attr_dim_sums else 0
-        # spike: 仅 dense（逐锚点 cv4 同构）；roi 请求显式报错
+        # 属性头形态: "dense" = 逐锚点 cv4（旧 checkpoint 兼容）; "roi" = RoI 特征头（与检测版同构）
         self.attr_mode = "dense"
 
         if not self.has_attrs:
@@ -115,17 +119,87 @@ class SegmentWithAttributes(Segment26):
         except Exception:
             pass
 
+    def _switch_to_roi(self) -> None:
+        """与 DetectWithAttributes._switch_to_roi 同构：dense 分支换成 RoI 池化头。
+
+        attr_roi_level<0 时启用多层头（每个 FPN 层一座塔）。
+        """
+        self.attr_mode = "roi"
+        self.attr_cv4 = None
+        if hasattr(self, "one2one_attr_cv4"):
+            self.one2one_attr_cv4 = None
+        self.attr_dim_sums = {cls_id: sum(dims) for cls_id, dims in self.attr_dims.items()}
+        self.max_attr_dim = max(self.attr_dim_sums.values()) if self.attr_dim_sums else 0
+        self.roi_level = int(getattr(self, "attr_roi_level", 0))
+        self.roi_size = int(getattr(self, "attr_roi_size", 7))
+        self.roi_pad = ROI_PAD
+        if self.roi_level < 0:
+            self.roi_head = MultiRoIAttributeHead(list(self.ch), self.max_attr_dim, self.roi_size)
+        else:
+            self.roi_head = RoIAttributeHead(int(self.ch[self.roi_level]), self.max_attr_dim, self.roi_size)
+        self.attr_bias_init()
+        # Match dtype/device with the detection head (important for AMP), same as _init_attr_branches
+        try:
+            ref = self.cv2[0][0].conv.weight
+            self.roi_head.to(device=ref.device, dtype=ref.dtype)
+        except Exception:
+            pass
+
+    def roi_pool(self, feat, boxes: torch.Tensor) -> torch.Tensor:
+        """RoI 模式 helper：boxes (B, R, 4) 输入像素 xyxy 池化；feat 为 list 时逐层池化后拼通道。
+
+        裁块前每边外扩 ROI_PAD（GT 框是贴多边形外接矩形的紧框，外扩保留车顶/车轮
+        等判型上下文）；训练（GT 框）与导出（检测框）共用同一路径，保证读法一致。
+        """
+        from .head_attr import roi_align_export
+
+        pad_x = (boxes[..., 2] - boxes[..., 0]).clamp(min=1.0) * ROI_PAD
+        pad_y = (boxes[..., 3] - boxes[..., 1]).clamp(min=1.0) * ROI_PAD
+        boxes = torch.stack(
+            [
+                (boxes[..., 0] - pad_x).clamp(min=0),
+                (boxes[..., 1] - pad_y).clamp(min=0),
+                boxes[..., 2] + pad_x,
+                boxes[..., 3] + pad_y,
+            ],
+            -1,
+        )
+        if isinstance(feat, (list, tuple)):
+            pooled = [
+                roi_align_export(f, boxes, self.roi_size, 1.0 / float(self.stride[i]))
+                for i, f in enumerate(feat)
+            ]
+            return torch.cat(pooled, 2)  # (B, R, sum(C), S, S) 沿通道拼接
+        stride = float(self.stride[self.roi_level])
+        return roi_align_export(feat, boxes, self.roi_size, 1.0 / stride)
+
+    def roi_logits(self, pooled: torch.Tensor) -> torch.Tensor:
+        """RoI 模式 helper：pooled (B, R, C, S, S) -> 属性 logits (B, R, max_attr_dim)。"""
+        return self.roi_head(pooled)
+
     def apply_attribute_config(self, attributes: dict) -> bool:
-        """按 data yaml 属性配置初始化或保留 attr_cv4 分支.
+        """按 data yaml 属性配置初始化或保留属性分支（dense attr_cv4 / RoI roi_head）.
 
         Returns:
             True = 本次重建了分支（fresh 训练，已做 attr bias 零初始化）；
             False = 配置未变，保留现有权重（resume/微调不丢已训练的属性分支）。
         """
-        if getattr(self, "attr_mode_req", "dense") == "roi":
-            raise NotImplementedError("SegmentWithAttributes spike 仅支持 attr_mode=dense")
         new_dims = self._compute_attr_dims(attributes or {})
+        want_roi = getattr(self, "attr_mode_req", "dense") == "roi"
         if self.has_attrs and self.attr_dims == new_dims:
+            if want_roi and getattr(self, "attr_mode", "dense") != "roi":
+                # dims unchanged but the head shape is being switched (dense -> RoI)
+                self._switch_to_roi()
+                return True
+            if not want_roi and getattr(self, "attr_mode", "dense") == "roi":
+                # RoI checkpoint resumed with attr_mode=dense: rebuild the dense branches
+                self.attr_mode = "dense"
+                self.roi_head = None
+                self._init_attr_branches(self.ch)
+                if getattr(self, "one2one_cv2", None) is not None:
+                    self.one2one_attr_cv4 = copy.deepcopy(self.attr_cv4)
+                self.attr_bias_init()
+                return True
             new_attrs = attributes or {}
             if self.attributes != new_attrs:
                 LOGGER.warning(
@@ -138,6 +212,9 @@ class SegmentWithAttributes(Segment26):
         self.attr_dims = new_dims
         self.has_attrs = bool(new_dims)
         if self.has_attrs:
+            if want_roi:
+                self._switch_to_roi()
+                return True
             self._init_attr_branches(self.ch)
             if getattr(self, "one2one_cv2", None) is not None:
                 self.one2one_attr_cv4 = copy.deepcopy(self.attr_cv4)
@@ -185,21 +262,30 @@ class SegmentWithAttributes(Segment26):
             return super().forward(x)
 
         preds = self.forward_head(x, **self.one2many)
-        if self.cv4 is not None:  # fuse 守卫：e2e fuse 保留 cv4 命名，非 e2e 置 None
-            preds["attr"] = self._forward_attr(x, self.cv4)
+        if getattr(self, "attr_mode", "dense") == "roi":
+            # RoI 模式: 训练期只带出池化层特征, RoIAlign 在 loss 里按 GT 框做(loss 才拿得到 batch);
+            # 多层头(attr_roi_level<0)带出全部 FPN 层
+            preds["roi_feat"] = x if self.roi_level < 0 else x[self.roi_level]
+        elif getattr(self, "attr_cv4", None) is not None:  # 属性分支不受 fuse 影响；防御式守卫
+            preds["attr"] = self._forward_attr(x, self.attr_cv4)
         proto = self.proto(x)
 
         if getattr(self, "one2one_cv2", None) is not None:  # 构造期结构检查建 one2one 分支
             x_detach = [xi.detach() for xi in x] if self.training else x  # detach keeps one2one out of the backbone
             one2one = self.forward_head(x_detach, **self.one2one)
-            x_attr_o2o = (x_detach if getattr(self, "attr_one2one_detach", True) else x) if self.training else x
-            one2one["attr"] = self._forward_attr(x_attr_o2o, self.one2one_attr_cv4)
+            if getattr(self, "attr_mode", "dense") == "roi":
+                one2one["roi_feat"] = x if self.roi_level < 0 else x[self.roi_level]  # 属性特征不 detach: RoI 头的梯度回传 backbone
+            else:
+                x_attr_o2o = (x_detach if getattr(self, "attr_one2one_detach", True) else x) if self.training else x
+                one2one["attr"] = self._forward_attr(x_attr_o2o, self.one2one_attr_cv4)
             preds = {"one2many": preds, "one2one": one2one}
 
         if isinstance(preds, dict):
             if "one2one" in preds:
                 preds["one2many"]["proto"] = proto
-                preds["one2one"]["proto"] = proto.detach()  # one2one 分支不回传 proto 梯度
+                preds["one2one"]["proto"] = (
+                    tuple(p.detach() for p in proto) if isinstance(proto, tuple) else proto.detach()
+                )  # one2one 分支不回传 proto 梯度
             else:
                 preds["proto"] = proto
 
@@ -216,7 +302,12 @@ class SegmentWithAttributes(Segment26):
             y = torch.cat([boxes, topk_scores, topk_labels], dim=-1)  # [B, 300, 6]
 
             topk_labels_long = topk_labels.squeeze(-1).long()
-            attr_topk = self._gather_attr_topk(branch["attr"], topk_idx, topk_labels_long)
+            if getattr(self, "attr_mode", "dense") == "roi":
+                # RoI 模式: 每个 top-k 框在池化层上裁块, 一个头出一份 logits(训练/部署同一份权重)
+                feat_in = x if self.roi_level < 0 else x[self.roi_level]
+                attr_topk = self.roi_logits(self.roi_pool(feat_in, boxes))
+            else:
+                attr_topk = self._gather_attr_topk(branch["attr"], topk_idx, topk_labels_long)
             branch["attr_topk"] = attr_topk
             # mask 系数按同一 topk 索引 gather：[B, nm, N] -> [B, 300, nm]
             coeff_topk = self._gather(branch["mask_coefficient"].permute(0, 2, 1), topk_idx)
@@ -232,7 +323,7 @@ class SegmentWithAttributes(Segment26):
         return ((y, proto), preds)
 
     def attr_bias_init(self):
-        """属性分支末层 bias 零初始化（attr_cv4 与 one2one_attr_cv4），不触碰检测/mask 头."""
+        """属性分支末层 bias 零初始化（attr_cv4 / one2one_attr_cv4 / roi_head），不触碰检测/mask 头."""
         branches = []
         if getattr(self, "attr_cv4", None) is not None:
             branches += list(self.attr_cv4.values())
@@ -241,6 +332,13 @@ class SegmentWithAttributes(Segment26):
         for branch in branches:
             for conv_seq in branch:
                 conv_seq[-1].bias.data[:] = 0.0
+        if getattr(self, "roi_head", None) is not None:
+            if hasattr(self.roi_head, "fc2"):  # 多层头: 只零初始化输出层
+                nn.init.zeros_(self.roi_head.fc2.weight)
+                nn.init.zeros_(self.roi_head.fc2.bias)
+            else:
+                nn.init.zeros_(self.roi_head.fc.weight)
+                nn.init.zeros_(self.roi_head.fc.bias)
 
     def bias_init(self):
         """Initialize biases for detection, mask-coefficient and attribute heads."""
