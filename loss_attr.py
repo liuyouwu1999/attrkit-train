@@ -70,11 +70,18 @@ class v8DetectionAttributeLoss(v8DetectionLoss):
             det_items["attr_loss"] = torch.tensor(0.0, device=self.device)
         return total_loss, det_items
 
-    def _padded_gt(self, roi_feat: torch.Tensor, batch: dict):
-        """GT padded to (B, max_objs, ...) in input-image pixels, plus a per-image object mask."""
-        b = roi_feat.shape[0]
-        dtype = roi_feat.dtype
-        imgsz = torch.tensor(roi_feat.shape[2:], device=self.device, dtype=dtype) * self.head.stride[self.head.roi_level]
+    def _padded_gt(self, roi_feat, batch: dict):
+        """GT padded to (B, max_objs, ...) in input-image pixels, plus a per-image object mask.
+
+        roi_feat 为多层头时是 FPN 层 list，取首层推导输入尺寸（各层同源 letterbox）。
+        """
+        if isinstance(roi_feat, (list, tuple)):
+            ref, stride_idx = roi_feat[0], 0
+        else:
+            ref, stride_idx = roi_feat, self.head.roi_level
+        b = ref.shape[0]
+        dtype = ref.dtype
+        imgsz = torch.tensor(ref.shape[2:], device=self.device, dtype=dtype) * self.head.stride[stride_idx]
         targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
         targets = self.preprocess(targets.to(self.device), b, scale_tensor=imgsz[[1, 0, 1, 0]])
         gt_labels, gt_bboxes = targets.split((1, 4), 2)  # cls, xyxy
@@ -343,12 +350,13 @@ class E2EAttrLoss:
 class v8SegmentationAttributeLoss(SegmentLoss26, v8DetectionAttributeLoss):
     """YOLO26 分割 + 逐实例属性损失：SegmentLoss26 的 box/seg/cls/dfl/sem + 属性交叉熵。
 
-    [attrkit-train modification 2026-12-08] seg spike；仅支持 dense 属性头。
+    [attrkit-train modification 2026-12-08] seg spike；dense 与 RoI 两种属性头形态
+    均支持（RoI 与 DetectWithAttributes 的 _roi_attribute_loss 共用实现）。
 
     MRO：SegmentLoss26 提供 mask 感知分配器（SegTaskAlignedAssigner）与
     get_assigned_targets_and_loss；v8DetectionAttributeLoss 提供属性超参初始化、
-    _calculate_attribute_loss、_attr_assign 与独立属性分配器；两支 __init__ 经
-    super() 链都会执行。loss_names 顺序 = (box, seg, cls, dfl, attr, sem)，
+    _calculate_attribute_loss、_attr_assign、_roi_attribute_loss 与独立属性分配器；
+    两支 __init__ 经 super() 链都会执行。loss_names 顺序 = (box, seg, cls, dfl, attr, sem)，
     loss 向量按下标对齐。
     """
 
@@ -409,19 +417,24 @@ class v8SegmentationAttributeLoss(SegmentLoss26, v8DetectionAttributeLoss):
 
         loss[1] *= self.hyp.box  # seg gain
 
-        # 属性项：与 v8DetectionAttributeLoss.loss 同构（seg 头仅 dense，无 roi 分支）
+        # 属性项：与 v8DetectionAttributeLoss.loss 同构（dense 逐锚点 / RoI 逐 GT 两形态）
         attr_weight = getattr(self.hyp, "attr", 0.5)
-        attr_preds = preds.get("attr", {}) if self.has_attrs else {}
-        if self.has_attrs and isinstance(attr_preds, dict) and attr_preds:
-            if self.attr_assign is not None:
-                fg_mask, target_gt_idx = self._attr_assign(preds, batch)
-            attr_loss = self._calculate_attribute_loss(attr_preds, batch, target_gt_idx, fg_mask)
+        if self.has_attrs and "roi_feat" in preds:
+            # RoI 模式: 逐 GT 框池化 P3 特征 -> 属性 logits, 一份交叉熵, 梯度回传 backbone
+            attr_loss = self._roi_attribute_loss(preds["roi_feat"], batch)
             loss[4] = attr_loss * attr_weight
-            # undamped attribute term with gradient, for E2EAttrLoss(attr_no_decay=True)
             self._last_attr_term = attr_loss * batch_size * attr_weight
         else:
             loss[4] = torch.tensor(0.0, device=self.device)
             self._last_attr_term = None
+            attr_preds = preds.get("attr", {}) if self.has_attrs else {}
+            if self.has_attrs and isinstance(attr_preds, dict) and attr_preds:
+                if self.attr_assign is not None:
+                    fg_mask, target_gt_idx = self._attr_assign(preds, batch)
+                attr_loss = self._calculate_attribute_loss(attr_preds, batch, target_gt_idx, fg_mask)
+                loss[4] = attr_loss * attr_weight
+                # undamped attribute term with gradient, for E2EAttrLoss(attr_no_decay=True)
+                self._last_attr_term = attr_loss * batch_size * attr_weight
 
         items = dict(zip(self.loss_names, loss.detach()))
         return loss.sum() * batch_size, items
