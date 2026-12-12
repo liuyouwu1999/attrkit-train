@@ -286,7 +286,15 @@ class DetectionValidator(BaseValidator):
         pred_scores = None
         preds_dict = None
 
-        if self.has_attrs and isinstance(preds, (tuple, list)):
+        if getattr(self, "_head_info", {}).get("head_type") == "SegmentWithAttributes":
+            # seg 头整体旁路本文件的 attr 机制: 分割验证的属性指标走独立评估脚本,
+            # 且 seg 在不同 fuse/end2end 状态下的输出形态 (raw, proto) 会被下方
+            # "second 是张量即 attr_topk" 的启发式误认成属性, 产生 2 维伪 logits
+            # 甚至把 proto 当 attr_topk 解码. preds 保持原样进入 NMS/掩码解码.
+            attr_topk = None
+            attr_preds = None
+            pred_scores = None
+        elif self.has_attrs and isinstance(preds, (tuple, list)):
             if len(preds) == 2:
                 first, second = preds
                 if torch.is_tensor(second):
@@ -304,7 +312,9 @@ class DetectionValidator(BaseValidator):
                     preds = first
             else:
                 preds = preds[0]
-        elif self.has_attrs and not self._attr_warned:
+        elif self.has_attrs and not self._attr_warned and getattr(
+            self, "_head_info", {}
+        ).get("head_type") != "SegmentWithAttributes":
             LOGGER.warning(f"attr postprocess: expected tuple with attr_preds, got {type(preds)}")
             self._attr_warned = True
 
@@ -549,12 +559,9 @@ class DetectionValidator(BaseValidator):
             )
 
             # fork: 逐实例属性指标（保留自 8.4.211-attr）
-            # seg 头跳过：本块按检测头的 pred_attrs 数据结构实现，分割验证走独立评估脚本
-            if (
-                self.has_attrs
-                and has_pred
-                and getattr(self, "_head_info", {}).get("head_type") != "SegmentWithAttributes"
-            ):
+            # seg 头跳过：本块按检测头的 pred_attrs 数据结构实现，分割验证走独立评估脚本；
+            # 用 _attr_head（仅检测头非空）做守卫，训练后最终 val 重载/重建模型时同样生效
+            if self.has_attrs and has_pred and getattr(self, "_attr_head", None) is not None:
                 self._update_attribute_metrics(predn, pbatch)
 
             if self.args.plots:
@@ -979,29 +986,33 @@ class DetectionValidator(BaseValidator):
 
                 attrs_text = ""
                 if "attributes" in pred and det_idx in pred["attributes"]:
-                    cls_attr_id, attr_list = pred["attributes"][det_idx]
-                    attr_dict = self.attributes.get(cls_attr_id, {}) if hasattr(self, "attributes") else {}
-                    attr_names = list(attr_dict.keys())
-                    attr_values = list(attr_dict.values())
-                    parts = []
-                    for ai, scores in enumerate(attr_list):
-                        if scores.numel() == 0:
-                            continue
-                        probs = torch.softmax(scores, dim=0)
-                        pred_idx = int(torch.argmax(probs).item())
-                        conf_attr = float(probs[pred_idx].item())
-                        name = attr_names[ai] if ai < len(attr_names) else f"attr{ai}"
-                        value = None
-                        if ai < len(attr_values):
-                            values_list = attr_values[ai]
-                            if pred_idx < len(values_list):
-                                value = values_list[pred_idx]
-                        if value is not None:
-                            parts.append(f"{name}={value}({conf_attr:.2f})")
-                        else:
-                            parts.append(f"{name}={pred_idx}({conf_attr:.2f})")
-                    if parts:
-                        attrs_text = " | ".join(parts)
+                    try:
+                        cls_attr_id, attr_list = pred["attributes"][det_idx]
+                        attr_dict = self.attributes.get(cls_attr_id, {}) if hasattr(self, "attributes") else {}
+                        attr_names = list(attr_dict.keys())
+                        attr_values = list(attr_dict.values())
+                        parts = []
+                        for ai, scores in enumerate(attr_list):
+                            if scores.numel() == 0 or scores.ndim != 1:
+                                continue  # 退化/非一维切片(如 val 模型装配差异产生的伪 logits)直接跳过
+                            probs = torch.softmax(scores, dim=0)
+                            pred_idx = int(torch.argmax(probs).item())
+                            conf_attr = float(probs[pred_idx].item())
+                            name = attr_names[ai] if ai < len(attr_names) else f"attr{ai}"
+                            value = None
+                            if ai < len(attr_values):
+                                values_list = attr_values[ai]
+                                if pred_idx < len(values_list):
+                                    value = values_list[pred_idx]
+                            if value is not None:
+                                parts.append(f"{name}={value}({conf_attr:.2f})")
+                            else:
+                                parts.append(f"{name}={pred_idx}({conf_attr:.2f})")
+                        if parts:
+                            attrs_text = " | ".join(parts)
+                    except Exception as e:  # 属性文本只是画图装饰, 任何异常都不应中断训练
+                        LOGGER.debug(f"attr label render skipped: {e}")
+                        attrs_text = ""
                 if attrs_text:
                     x1, y1, x2, y2 = map(int, box)
                     annotator.text([x1, y2], attrs_text, anchor="bottom", box_color=colors(cls_id, True))
