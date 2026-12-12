@@ -101,6 +101,41 @@ yolo detect train data=datasets/example-vehicle/data.yaml \
   监督密度与裁剪分类器对齐；默认 dense 逐锚点模式在本 demo 上更优
 - 类别不均衡另有 `attr_cb_beta`、`attr_logit_adj_tau` 两个可调参数
 
+### 分割属性头与两阶段属性训练
+
+`spike/attr-seg` 分支新增实例分割属性头 `SegmentWithAttributes`：在 yolo26-seg 的掩码头上并行一组属性分支（`attr_mode=roi` 单层，或 `attr_roi_level=-1` 启用 P3/P4/P5 多层塔），导出为四路输出（output0 / attr_topk / mask_coeff / proto）：前两者的格式与检测版一致，mask_coeff 与 proto 为 yolo26-seg 原生格式。
+
+分割任务上属性头推荐两阶段训练，`tools/attr_train.py` 一条命令完成全程（imgsz 贯穿两阶段，以 `imgsz=416` 形式传入，默认 416）：
+
+```bash
+python tools/attr_train.py task=segment model=cfg/models/26/yolo26-attr-seg-n.yaml \
+    data=<你的data.yaml> imgsz=416 epochs=200 batch=32
+```
+
+1. **主训练**：掩码、检测与 dense 属性头照常联合训练；
+2. **属性头离线重训**（自动执行）：冻结主体，按 GT 框（每边外扩 10%）在特征图上裁块，把属性头当独立分类器重训（类平衡交叉熵），再把权重装回模型，产出 `<best>_attr.pt`（可直接 `yolo export`）。
+
+分两步的原因：掩码、语义分割与属性任务共享同一组特征，联合训练后期属性头学到的稀有取值判断会被其他任务的梯度冲掉；冻结主体单独训头能保留这个解。两阶段只重训属性头，主体与检测/掩码头权重不变，检测与掩码指标与联合训练一致。
+
+vehicle 数据集（COCO 车辆子集，沿用 COCO 类别作 type 标注、附分割多边形；15000 训练 / 707 验证，未随仓库发布）上的同口径对比（属性 top-1 准确率：预测框与 GT 框 IoU≥0.5 同类匹配后逐实例判型，两方案共享同一检测主体、匹配集一致，1312 实例）：
+
+| 方案 | 总体 | bus | car | truck |
+|---|---|---|---|---|
+| dense 联合 | 77.4% | 39.8% | **99.0%** | 28.0% |
+| 两阶段 | **84.5%** | **78.5%** | 92.9% | **58.2%** |
+
+car 上 99.0%→92.9% 是类平衡加权的有意取舍：权重向稀有取值（bus/truck）倾斜，
+增益以常见类的小幅回撤为代价。
+
+数字与评估协议详见 [assets/attrseg/comparison_metrics.md](assets/attrseg/comparison_metrics.md)。检测头没有掩码/语义任务竞争，dense 联合仍是最优（89.3% 对两阶段 87.7%，另一套检测标注数据），检测默认保持 dense 不变。
+
+只补训已有模型的属性头：
+
+```bash
+python tools/attr_stage2.py --weights runs/xxx/weights/best.pt \
+    --data <你的data.yaml> --roi-level -1 --export-onnx
+```
+
 ### 指标
 
 `yolo detect val` 在检测指标之外输出逐属性 AP / Recall，哪档状态弱看分档指标就知道。
@@ -306,6 +341,8 @@ attributes:
 - `tools/export_attr.py` — 导出带属性输出的 ONNX
 - `tools/gen_attr_ini.py` — 从 data yaml 生成属性 INI
 - `tools/strip_metadata.py` — 剥离导出 ONNX 的非推理元数据（时间/框架版本）
+- `tools/attr_stage2.py` — 对已训好的模型离线重训属性头并移植（两阶段属性训练第二阶段）
+- `tools/attr_train.py` — 主训练 + 属性头自动离线训练 + 导出，一条命令（分割属性推荐入口）
 
 ## License
 

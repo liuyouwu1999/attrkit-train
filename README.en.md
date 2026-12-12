@@ -136,6 +136,40 @@ head that reads every box at the same resolution (optional).*
   the default dense per-anchor mode is stronger on this demo
 - `attr_cb_beta` and `attr_logit_adj_tau` are available for imbalanced attribute values
 
+### Segmentation attribute head and two-phase attribute training
+
+The `spike/attr-seg` branch adds an instance-segmentation attribute head, `SegmentWithAttributes`: a set of attribute branches runs beside the yolo26-seg mask head (`attr_mode=roi` for single-level, or `attr_roi_level=-1` for a P3/P4/P5 tower), and the export produces four outputs (output0 / attr_topk / mask_coeff / proto): the first two share the detection format, while mask_coeff and proto follow the native yolo26-seg layout.
+
+For segmentation we recommend two-phase attribute training; `tools/attr_train.py` runs the whole thing in one command (imgsz applies to both phases — pass `imgsz=416`, default 416):
+
+```bash
+python tools/attr_train.py task=segment model=cfg/models/26/yolo26-attr-seg-n.yaml \
+    data=<your data.yaml> imgsz=416 epochs=200 batch=32
+```
+
+1. **Main training**: the mask, detection and dense attribute heads train jointly as usual;
+2. **Offline attribute-head retraining** (runs automatically): with the trunk frozen, features are cropped at each GT box with each side expanded by 10%, and the attribute head is retrained as a standalone classifier with class-balanced cross-entropy, then its weights are written back into the model, producing `<best>_attr.pt` (ready for `yolo export`).
+
+Why two phases: the mask, semantic-segmentation and attribute tasks share the same features, and late in joint training the gradient pressure from the other tasks washes out the rare-value solution the attribute head has learned. Two-phase training retrains the attribute head only — the trunk and the detection/mask heads keep their weights, and detection and mask metrics stay identical to joint training.
+
+On a vehicle dataset built from a COCO vehicle subset, reusing COCO classes as type labels with segmentation polygons (15000 train / 707 val, not shipped with the repository), under the same evaluation protocol (attribute top-1 accuracy: predictions and GT matched per class at IoU≥0.5, then judged per instance; both variants share the same detection trunk and the same 1312-instance match set):
+
+| Variant | Overall | bus | car | truck |
+|---|---|---|---|---|
+| dense joint | 77.4% | 39.8% | **99.0%** | 28.0% |
+| two-phase | **84.5%** | **78.5%** | 92.9% | **58.2%** |
+
+The 99.0%→92.9% on car is the intended trade-off of class-balanced weighting: it deliberately tilts accuracy toward the rare values (bus/truck) at the cost of a small regression on the common one.
+
+Numbers and the evaluation protocol are archived in [assets/attrseg/comparison_metrics.md](assets/attrseg/comparison_metrics.md). The detection head has no mask/semantic competition, and dense joint training remains the best option there (89.3% vs 87.7% for two-phase, on a separate detection-annotated dataset), so detection keeps its default.
+
+To retrain only the attribute head of an existing model:
+
+```bash
+python tools/attr_stage2.py --weights runs/xxx/weights/best.pt \
+    --data <your data.yaml> --roi-level -1 --export-onnx
+```
+
 ### Metrics
 
 `yolo detect val` reports per-attribute AP / Recall next to the detection metrics; the
@@ -374,6 +408,8 @@ full details in [docs/export-format.md](docs/export-format.md); the inference si
 - `tools/export_attr.py` — export ONNX with attribute outputs
 - `tools/gen_attr_ini.py` — generate the attribute INI from data.yaml
 - `tools/strip_metadata.py` — strip non-inference metadata (timestamps, framework version) from exported ONNX
+- `tools/attr_stage2.py` — retrain the attribute head offline on a trained model and transplant it (phase 2 of two-phase attribute training)
+- `tools/attr_train.py` — main training + automatic offline attribute-head training + export, one command (recommended entry for segmentation attributes)
 
 ## License
 
